@@ -1,0 +1,13 @@
+.env
+
+01_raw_png/*
+!01_raw_png/.gitkeep
+02_clean_eps/*
+!02_clean_eps/.gitkeep
+metadata.csv
+
+.trace_done
+__pycache__/
+*.py[cod]
+.venv/
+venv/
