@@ -21,7 +21,7 @@ ILLUSTRATOR_EXE = os.getenv(
     "ILLUSTRATOR_EXE",
     r"C:\Program Files\Adobe\Adobe Illustrator 2021\Support Files\Contents\Windows\Illustrator.exe",
 )
-PRIMARY_MODEL = "gemini-3.8-flash-lite"
+PRIMARY_MODEL = "gemini-2.5-flash-lite"
 REQUEST_DELAY_SECONDS = 3
 ILLUSTRATOR_TIMEOUT_SECONDS = 900  # Batas tunggu maksimal 15 menit untuk batch besar
 
@@ -137,26 +137,28 @@ def prepare_thumbnail(img_path: Path) -> types.Part:
 
 
 def get_available_models(client: genai.Client) -> list[str]:
-    candidates = [PRIMARY_MODEL, "gemini-3.8-flash"]
-    excluded = ("embedding", "imagen", "veo", "tts", "audio", "live", "robotics", "computer-use")
+    candidates = [PRIMARY_MODEL, "gemini-2.5-flash"]
+    excluded = (
+        "embedding", "imagen", "veo", "tts", "audio",
+        "live", "robotics", "computer-use", "1.5", "2.0"
+    )
     try:
+        lite_models = []
         flash_models = []
-        pro_models = []
         for m in client.models.list():
-            name = getattr(m, "name", "")
-            lower = name.lower()
+            short = getattr(m, "name", "").replace("models/", "")
+            lower = short.lower()
             if "gemini" not in lower or any(x in lower for x in excluded):
                 continue
-            if "lite" in lower or "flash" in lower:
-                flash_models.append(name)
-            elif "pro" in lower:
-                pro_models.append(name)
-        for name in flash_models + pro_models:
-            short = name.replace("models/", "")
-            if short not in candidates and name not in candidates:
+            if "lite" in lower:
+                lite_models.append(short)
+            elif "flash" in lower:
+                flash_models.append(short)
+        for name in sorted(lite_models, reverse=True) + sorted(flash_models, reverse=True):
+            if name not in candidates:
                 candidates.append(name)
     except Exception:
-        candidates.append("gemini-3.8-pro")
+        pass
     return candidates
 
 
@@ -259,7 +261,7 @@ def generate_metadata_csv() -> None:
                 "Releases": "",
             })
             f.flush()
-            print(f"  - [{idx + 1}/{len(pending_eps)}] OK: {eps_path.name} -> {meta.title}")
+            print(f"  - [{idx + 1}/{len(pending_eps)}] OK: {eps_path.name} -> {meta.title}", flush=True)
 
             if idx < len(pending_eps) - 1:
                 time.sleep(REQUEST_DELAY_SECONDS)
