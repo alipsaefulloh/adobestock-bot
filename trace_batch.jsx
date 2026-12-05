@@ -1,204 +1,231 @@
-// Adobe Stock Auto Image Trace & Transparent Hole Cleanup (v2)
+// Adobe Stock Auto Image Trace & Transparent Hole Cleanup (Final)
 // Created by Alip Saefulloh (https://github.com/alipsaefulloh/adobestock-bot)
 
-// === PENGATURAN UTAMA ===
-var TRACE_MODE = "COLOR";       // "COLOR" untuk ikon berwarna, "MONO" untuk 1 warna hitam
-var REMOVE_ALL_WHITE = true;    // true = lubang putih bolong transparan; false = hanya hapus background luar
-var MIN_PATH_AREA = 6;          // Batas minimal luas path (pt^2) untuk menyapu serpihan mikro sisa Pathfinder
-var QUIT_WHEN_DONE = true;      // Otomatis tutup Illustrator setelah selesai agar Python lanjut
+#target illustrator
+app.userInteractionLevel = UserInteractionLevel.DONTDISPLAYALERTS;
 
-var baseFolder = File($.fileName).parent;
-var inputFolder = new Folder(baseFolder + "/01_raw_png");
-var outputFolder = new Folder(baseFolder + "/02_clean_eps");
-var doneFlag = new File(baseFolder + "/.trace_done");
+// === KONFIGURASI TRACE ===
+var TRACE_MODE = "COLOR";        // "COLOR" (maks 10 warna solid) atau "MONO" (hitam-putih)
+var REMOVE_ALL_WHITE = true;     // true = hapus background putih & lubangi area putih dalam objek
+var ARTBOARD_SIZE = 2000;        // Ukuran kanvas EPS (px/pt)
+var TARGET_ICON_SIZE = 1600;     // Ukuran sisi terpanjang ikon di dalam kanvas
+var MIN_SPECK_AREA = 6;          // Hapus serpihan vektor mikro di bawah 6 pt^2
 
-if (doneFlag.exists) {
-    doneFlag.remove();
+var scriptFile = new File($.fileName);
+var baseFolder = scriptFile.parent;
+var rawFolder = new Folder(baseFolder.fsName + "/01_raw_png");
+var epsFolder = new Folder(baseFolder.fsName + "/02_clean_eps");
+var doneFlag = new File(baseFolder.fsName + "/.trace_done");
+var errFlag = new File(baseFolder.fsName + "/.trace_error");
+
+function isValidImage(fileObj) {
+    if (!(fileObj instanceof File)) return false;
+    var name = fileObj.name.toLowerCase();
+    return (
+        name.indexOf(".png", name.length - 4) !== -1 ||
+        name.indexOf(".jpg", name.length - 4) !== -1 ||
+        name.indexOf(".jpeg", name.length - 5) !== -1
+    );
 }
 
-if (!outputFolder.exists) {
-    outputFolder.create();
+function getBaseName(fileName) {
+    var dotIdx = fileName.lastIndexOf(".");
+    return dotIdx > 0 ? fileName.substring(0, dotIdx) : fileName;
 }
 
-var files = inputFolder.getFiles(/\.(png|jpg|jpeg)$/i);
+function isNearWhite(color) {
+    if (!color) return false;
+    var type = color.typename;
+    if (type === "RGBColor") {
+        return color.red >= 242 && color.green >= 242 && color.blue >= 242;
+    }
+    if (type === "GrayColor") {
+        return color.gray <= 5;
+    }
+    if (type === "CMYKColor") {
+        return color.cyan <= 3 && color.magenta <= 3 && color.yellow <= 3 && color.black <= 3;
+    }
+    if (type === "SpotColor") {
+        return isNearWhite(color.spot.color);
+    }
+    return false;
+}
 
-if (files.length > 0) {
-    app.userInteractionLevel = UserInteractionLevel.DONTDISPLAYALERTS;
-
-    for (var i = 0; i < files.length; i++) {
-        processFileSafe(files[i]);
+function collectVectorItems(container, result) {
+    for (var i = 0; i < container.pageItems.length; i++) {
+        var item = container.pageItems[i];
+        if (item.typename === "PathItem" || item.typename === "CompoundPathItem") {
+            result.push(item);
+        } else if (item.typename === "GroupItem") {
+            collectVectorItems(item, result);
+        }
     }
 }
 
-// Tulis sinyal selesai untuk Python sebelum Illustrator ditutup
-doneFlag.open("w");
-doneFlag.write("ok");
-doneFlag.close();
-
-if (QUIT_WHEN_DONE) {
-    app.quit();
+function getSamplePath(item) {
+    if (item.typename === "PathItem") {
+        return item;
+    }
+    if (item.typename === "CompoundPathItem" && item.pathItems.length > 0) {
+        return item.pathItems[0];
+    }
+    return null;
 }
 
-function processFileSafe(fileObj) {
-    var doc = null;
-    try {
-        doc = app.documents.add(DocumentColorSpace.RGB, 2000, 2000);
-        var placed = doc.placedItems.add();
-        placed.file = fileObj;
+function getTotalArea(item) {
+    if (item.typename === "PathItem") {
+        return Math.abs(item.area);
+    }
+    if (item.typename === "CompoundPathItem") {
+        var total = 0;
+        for (var i = 0; i < item.pathItems.length; i++) {
+            total += Math.abs(item.pathItems[i].area);
+        }
+        return total;
+    }
+    return 0;
+}
 
-        var traced = placed.trace();
-        var opts = traced.tracing.tracingOptions;
+function processSingleImage(imgFile, outEpsFile) {
+    var doc = app.documents.add(DocumentColorSpace.RGB, ARTBOARD_SIZE, ARTBOARD_SIZE);
+
+    try {
+        var placed = doc.placedItems.add();
+        placed.file = imgFile;
+
+        var pluginItem = placed.trace();
+        var opts = pluginItem.tracing.tracingOptions;
 
         if (TRACE_MODE === "MONO") {
             opts.tracingMode = TracingModeType.TRACINGMODEBLACKANDWHITE;
-            opts.threshold = 135;
-            opts.paths = 45;
-            opts.corners = 50;
-            opts.noise = 30;
+            opts.threshold = 128;
             opts.ignoreWhite = true;
         } else {
             opts.tracingMode = TracingModeType.TRACINGMODECOLOR;
-            if (typeof TracingColorType !== "undefined") {
-                opts.colorType = TracingColorType.TRACINGLIMITEDCOLOR;
-            }
-            if (typeof TracingMethodType !== "undefined") {
-                opts.tracingMethod = TracingMethodType.TRACINGMETHODABUTTING;
-            }
-            opts.maxColors = 6;
-            opts.paths = 50;
-            opts.corners = 75;
-            opts.noise = 25;
-            opts.ignoreWhite = false;
+            opts.maxColors = 10;
         }
 
-        app.redraw();
-        var groupItem = traced.tracing.expandTracing();
+        try {
+            opts.colorFidelity = 100;
+            opts.pathFidelity = 65;
+            opts.cornerFidelity = 85;
+            opts.noise = 25;
+            opts.fills = true;
+            opts.strokes = false;
+            opts.snapCurveToLines = true;
+        } catch (optErr) {}
 
-        if (TRACE_MODE === "COLOR") {
-            // 1. Hapus kotak putih background luar terlebih dahulu
-            var outerW = groupItem.width;
-            var outerH = groupItem.height;
-            cleanContainer(groupItem, outerW, outerH, true);
+        var expandedGroup = pluginItem.tracing.expandTracing();
 
-            // 2. Potong lapisan bertumpuk dengan Pathfinder Merge agar lubang putih tembus transparan
+        if (TRACE_MODE === "COLOR" && REMOVE_ALL_WHITE) {
             doc.selection = null;
-            groupItem.selected = true;
+            expandedGroup.selected = true;
             app.executeMenuCommand("Live Pathfinder Merge");
             app.executeMenuCommand("expandStyle");
-
-            if (doc.selection && doc.selection.length > 0) {
-                groupItem = doc.selection[0];
-            }
-
-            // 3. Hapus semua sisa warna putih di dalam lubang + path kosong sisa Pathfinder
-            if (REMOVE_ALL_WHITE) {
-                cleanContainer(groupItem, 0, 0, false);
-            }
-
-            // 4. Sapu bersih serpihan vektor mikro (< MIN_PATH_AREA) agar lolos kurasi Quality Issues
-            removeSlivers(groupItem);
-        } else {
-            cleanContainer(groupItem, 0, 0, false);
-            removeSlivers(groupItem);
         }
 
-        // Skalakan proporsional ke 1600px (80% artboard) dan ratakan ke tengah
-        if (groupItem.width > 0 && groupItem.height > 0) {
-            var maxSide = Math.max(groupItem.width, groupItem.height);
-            var scaleFactor = (1600 / maxSide) * 100;
-            groupItem.resize(scaleFactor, scaleFactor, true, true, true, true, scaleFactor);
+        var allItems = [];
+        collectVectorItems(doc, allItems);
 
-            var ab = doc.artboards[0].artboardRect;
-            var abCenterX = (ab[0] + ab[2]) / 2;
-            var abCenterY = (ab[1] + ab[3]) / 2;
-
-            groupItem.left = abCenterX - (groupItem.width / 2);
-            groupItem.top = abCenterY + (groupItem.height / 2);
+        for (var i = allItems.length - 1; i >= 0; i--) {
+            var item = allItems[i];
+            try {
+                var sample = getSamplePath(item);
+                if (!sample) {
+                    item.remove();
+                    continue;
+                }
+                if (!sample.filled && !sample.stroked) {
+                    item.remove();
+                    continue;
+                }
+                if (REMOVE_ALL_WHITE && sample.filled && isNearWhite(sample.fillColor)) {
+                    item.remove();
+                    continue;
+                }
+                if (getTotalArea(item) < MIN_SPECK_AREA) {
+                    item.remove();
+                    continue;
+                }
+            } catch (itemErr) {
+                try { item.remove(); } catch (e2) {}
+            }
         }
 
-        // Simpan ke Illustrator 10 EPS
-        var baseName = fileObj.name.replace(/\.[^\.]+$/, "");
-        var outFile = new File(outputFolder + "/" + baseName + ".eps");
+        var cleanItems = [];
+        collectVectorItems(doc, cleanItems);
+
+        if (cleanItems.length > 0) {
+            var masterGroup = doc.groupItems.add();
+            for (var k = cleanItems.length - 1; k >= 0; k--) {
+                cleanItems[k].move(masterGroup, ElementPlacement.PLACEATBEGINNING);
+            }
+
+            var w = masterGroup.width;
+            var h = masterGroup.height;
+            var maxSide = Math.max(w, h);
+
+            if (maxSide > 0) {
+                var scalePercent = (TARGET_ICON_SIZE / maxSide) * 100;
+                masterGroup.resize(scalePercent, scalePercent);
+            }
+
+            var abRect = doc.artboards[0].artboardRect;
+            var abCenterX = (abRect[0] + abRect[2]) / 2;
+            var abCenterY = (abRect[1] + abRect[3]) / 2;
+
+            masterGroup.left = abCenterX - (masterGroup.width / 2);
+            masterGroup.top = abCenterY + (masterGroup.height / 2);
+        }
 
         var epsOpts = new EPSSaveOptions();
         epsOpts.compatibility = Compatibility.ILLUSTRATOR10;
         epsOpts.preview = EPSPreview.COLORTIFF;
+        epsOpts.embedAllFonts = false;
         epsOpts.embedLinkedFiles = false;
         epsOpts.includeDocumentThumbnails = true;
         epsOpts.cmykPostScript = false;
         epsOpts.postScript = EPSPostScriptLevelEnum.LEVEL2;
 
-        doc.saveAs(outFile, epsOpts);
-    } catch (e) {
-        // Jika satu gambar korup/gagal, lewati tanpa menghentikan batch berikutnya
+        doc.saveAs(outEpsFile, epsOpts);
     } finally {
-        if (doc !== null) {
-            try {
-                doc.close(SaveOptions.DONOTSAVECHANGES);
-            } catch (closeErr) {}
+        doc.close(SaveOptions.DONOTSAVECHANGES);
+    }
+}
+
+function main() {
+    if (errFlag.exists) {
+        errFlag.remove();
+    }
+    if (!epsFolder.exists) {
+        epsFolder.create();
+    }
+
+    if (rawFolder.exists) {
+        var files = rawFolder.getFiles();
+        for (var i = 0; i < files.length; i++) {
+            var f = files[i];
+            if (!isValidImage(f)) continue;
+
+            var baseName = getBaseName(f.name);
+            var outEps = new File(epsFolder.fsName + "/" + baseName + ".eps");
+
+            if (outEps.exists) continue;
+
+            processSingleImage(f, outEps);
         }
     }
 }
 
-function cleanContainer(container, outerW, outerH, outerOnly) {
-    var i, j, p, cp;
-
-    for (i = container.pathItems.length - 1; i >= 0; i--) {
-        p = container.pathItems[i];
-        if (shouldRemovePath(p, outerW, outerH, outerOnly)) {
-            p.remove();
-        }
-    }
-
-    for (i = container.compoundPathItems.length - 1; i >= 0; i--) {
-        cp = container.compoundPathItems[i];
-        for (j = cp.pathItems.length - 1; j >= 0; j--) {
-            if (shouldRemovePath(cp.pathItems[j], outerW, outerH, outerOnly)) {
-                cp.pathItems[j].remove();
-            }
-        }
-    }
-
-    for (i = container.groupItems.length - 1; i >= 0; i--) {
-        cleanContainer(container.groupItems[i], outerW, outerH, outerOnly);
-    }
-}
-
-function shouldRemovePath(p, outerW, outerH, outerOnly) {
-    if (!p.filled && !p.stroked) return true;
-    if (!p.filled) return false;
-
-    if (TRACE_MODE === "MONO") {
-        var black = new RGBColor();
-        black.red = 0;
-        black.green = 0;
-        black.blue = 0;
-        p.fillColor = black;
-        return false;
-    }
-
-    if (p.fillColor.typename === "RGBColor") {
-        var c = p.fillColor;
-        var isWhite = (c.red > 245 && c.green > 245 && c.blue > 245);
-        if (!isWhite) return false;
-
-        if (outerOnly) {
-            return (Math.abs(p.width - outerW) < 5 && Math.abs(p.height - outerH) < 5);
-        }
-        return true;
-    }
-    return false;
-}
-
-function removeSlivers(container) {
-    var i, p;
-    for (i = container.pathItems.length - 1; i >= 0; i--) {
-        p = container.pathItems[i];
-        if (p.filled && Math.abs(p.area) < MIN_PATH_AREA) {
-            p.remove();
-        }
-    }
-    for (i = container.groupItems.length - 1; i >= 0; i--) {
-        removeSlivers(container.groupItems[i]);
-    }
+try {
+    main();
+} catch (err) {
+    errFlag.open("w");
+    errFlag.write("Line " + err.line + ": " + err.message);
+    errFlag.close();
+} finally {
+    doneFlag.open("w");
+    doneFlag.write("done");
+    doneFlag.close();
+    app.quit();
 }

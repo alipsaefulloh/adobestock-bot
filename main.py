@@ -11,7 +11,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
-from PIL import Image
+from PIL import Image, ImageFilter
 from pydantic import BaseModel, Field
 
 load_dotenv()
@@ -23,7 +23,7 @@ ILLUSTRATOR_EXE = os.getenv(
 )
 PRIMARY_MODEL = "gemini-2.5-flash-lite"
 REQUEST_DELAY_SECONDS = 3
-ILLUSTRATOR_TIMEOUT_SECONDS = 900  # Batas tunggu maksimal 15 menit untuk batch besar
+ILLUSTRATOR_TIMEOUT_SECONDS = 900
 
 BASE_DIR = Path(__file__).resolve().parent
 RAW_DIR = BASE_DIR / "01_raw_png"
@@ -65,6 +65,49 @@ def get_api_keys() -> list[str]:
     return keys
 
 
+def clean_for_trace(img_rgb: Image.Image) -> Image.Image:
+    w, h = img_rgb.size
+    scale = 1600 / max(w, h)
+    upscaled = img_rgb.resize(
+        (max(1, int(w * scale)), max(1, int(h * scale))),
+        Image.Resampling.BICUBIC,
+    )
+    smoothed = upscaled.filter(ImageFilter.MedianFilter(size=5))
+
+    quantized = smoothed.quantize(colors=32, method=Image.Quantize.FASTOCTREE)
+    palette = quantized.getpalette() or []
+    num_colors = len(palette) // 3
+
+    clusters: list[tuple[int, int, int]] = [(255, 255, 255)]
+    remap = list(range(256))
+
+    for idx in range(num_colors):
+        r, g, b = palette[idx * 3 : idx * 3 + 3]
+        if r > 235 and g > 235 and b > 235:
+            remap[idx] = 0
+            continue
+
+        matched_idx = None
+        for c_idx, (cr, cg, cb) in enumerate(clusters):
+            if ((r - cr) ** 2 + (g - cg) ** 2 + (b - cb) ** 2) < 30 ** 2:
+                matched_idx = c_idx
+                break
+
+        if matched_idx is None:
+            matched_idx = len(clusters)
+            clusters.append((r, g, b))
+        remap[idx] = matched_idx
+
+    new_palette: list[int] = []
+    for cr, cg, cb in clusters:
+        new_palette.extend([cr, cg, cb])
+    new_palette.extend([255, 255, 255] * (256 - len(clusters)))
+
+    cleaned = quantized.point(remap)
+    cleaned.putpalette(new_palette)
+    return cleaned.convert("RGB")
+
+
 def run_illustrator_trace() -> None:
     raw_images = (
         list(RAW_DIR.glob("*.png"))
@@ -78,16 +121,28 @@ def run_illustrator_trace() -> None:
         img for img in raw_images if not (EPS_DIR / f"{img.stem}.eps").exists()
     ]
     if not pending_images:
-        print("[1/2] Semua file .eps sudah ada di 02_clean_eps, melewati Illustrator.")
+        print("[1/2] Semua file .eps sudah ada di 02_clean_eps, melewati Illustrator.", flush=True)
         return
 
     if not Path(ILLUSTRATOR_EXE).exists():
         raise FileNotFoundError(f"Illustrator.exe tidak ditemukan di: {ILLUSTRATOR_EXE}")
 
+    print("[1/2] Membersihkan warna & merapikan tepi gambar sebelum trace...", flush=True)
+    for img_path in pending_images:
+        with Image.open(img_path) as im:
+            cleaned_img = clean_for_trace(im.convert("RGB"))
+        clean_png = RAW_DIR / f"{img_path.stem}.png"
+        cleaned_img.save(clean_png, format="PNG")
+        if img_path.suffix.lower() != ".png":
+            img_path.unlink()
+
     if DONE_FLAG.exists():
         DONE_FLAG.unlink()
 
-    print(f"[1/2] Menjalankan Adobe Illustrator untuk memproses {len(raw_images)} gambar...")
+    print(
+        f"[1/2] Menjalankan Adobe Illustrator untuk memproses {len(pending_images)} gambar...",
+        flush=True,
+    )
     subprocess.Popen([ILLUSTRATOR_EXE, str(JSX_FILE)])
 
     waited = 0
@@ -100,9 +155,9 @@ def run_illustrator_trace() -> None:
             f"Illustrator tidak menyelesaikan trace dalam {ILLUSTRATOR_TIMEOUT_SECONDS} detik."
         )
 
-    time.sleep(1)  # Beri jeda singkat agar kunci file .eps terakhir dilepas sepenuhnya
+    time.sleep(1)
     DONE_FLAG.unlink(missing_ok=True)
-    print("[1/2] Proses Image Trace & ekspor .eps selesai.")
+    print("[1/2] Proses Image Trace & ekspor .eps selesai.", flush=True)
 
 
 def load_processed_filenames() -> set[str]:
@@ -192,14 +247,17 @@ def request_metadata_with_rotation(
                     last_error = e
                     err_msg = str(e)
                     if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg:
-                        print(f"  - Key #{key_idx + 1} ({model_name}) limit (429), lanjut cadangan...")
+                        print(
+                            f"  - Key #{key_idx + 1} ({model_name}) limit (429), lanjut cadangan...",
+                            flush=True,
+                        )
                         time.sleep(2)
                         break
                     elif "503" in err_msg or "UNAVAILABLE" in err_msg:
                         if attempt < 2:
                             time.sleep(3)
                         else:
-                            print(f"  - {model_name} penuh (503), pindah model...")
+                            print(f"  - {model_name} penuh (503), pindah model...", flush=True)
                     elif "404" in err_msg or "NOT_FOUND" in err_msg or "400" in err_msg:
                         break
                     else:
@@ -218,12 +276,13 @@ def generate_metadata_csv() -> None:
     pending_eps = [p for p in eps_files if p.name not in done]
 
     if not pending_eps:
-        print("[2/2] Semua file .eps sudah tercatat di metadata.csv.")
+        print("[2/2] Semua file .eps sudah tercatat di metadata.csv.", flush=True)
         return
 
     print(
         f"[2/2] Membuat metadata AI ({len(pending_eps)} file baru dari {len(eps_files)} total, "
-        f"{len(api_keys)} API key aktif)..."
+        f"{len(api_keys)} API key aktif)...",
+        flush=True,
     )
     model_cache: dict[str, list[str]] = {}
     write_header = not CSV_FILE.exists() or CSV_FILE.stat().st_size == 0
@@ -242,14 +301,14 @@ def generate_metadata_csv() -> None:
                 None,
             )
             if not src_img:
-                print(f"  - Lewati {eps_path.name}: gambar sumber tidak ditemukan.")
+                print(f"  - Lewati {eps_path.name}: gambar sumber tidak ditemukan.", flush=True)
                 continue
 
             try:
                 thumb_img = prepare_thumbnail(src_img)
                 meta = request_metadata_with_rotation(api_keys, thumb_img, model_cache)
             except Exception as e:
-                print(f"  - GAGAL {eps_path.name}: {e} — lanjut ke file berikutnya.")
+                print(f"  - GAGAL {eps_path.name}: {e} — lanjut ke file berikutnya.", flush=True)
                 continue
 
             category_id = meta.category_id if 1 <= meta.category_id <= 21 else 8
@@ -261,12 +320,15 @@ def generate_metadata_csv() -> None:
                 "Releases": "",
             })
             f.flush()
-            print(f"  - [{idx + 1}/{len(pending_eps)}] OK: {eps_path.name} -> {meta.title}", flush=True)
+            print(
+                f"  - [{idx + 1}/{len(pending_eps)}] OK: {eps_path.name} -> {meta.title}",
+                flush=True,
+            )
 
             if idx < len(pending_eps) - 1:
                 time.sleep(REQUEST_DELAY_SECONDS)
 
-    print(f"\nSelesai! File metadata tersimpan di: {CSV_FILE}")
+    print(f"\nSelesai! File metadata tersimpan di: {CSV_FILE}", flush=True)
 
 
 if __name__ == "__main__":
